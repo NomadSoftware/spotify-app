@@ -5,5 +5,10 @@
   "assets": {
     "directory": "./dist",
     "not_found_handling": "single-page-application"
-  }
+  },
+  // Required, though it may be empty: `wrangler preview` refuses to run
+  // without it, and Workers Builds runs that command for every
+  // non-production branch (Dependabot's, for instance). Nothing to override
+  // in an assets-only Worker, so the block stays empty.
+  "previews": {}
 }
