@@ -87,7 +87,8 @@ environment when building outside this machine.
   call). With **neglect-first** enabled (default), half the playlist comes from
   the 100 least-heard candidates — never-recorded-in-history first (oldest
   likes first), then oldest last-played — and the rest from the balance.
-  Auto-refresh on open when older than 12h, or "Refresh playlist now" any time.
+  Refreshes only when you press "Refresh playlist now"; the tab shows when the
+  playlist was last updated.
 - **Which playlist gets updated**: the app finds its playlist by name. It
   looks for a playlist you own that has the configured name *and* the
   description the app writes, through `GET /search` and `GET /me/playlists`.
