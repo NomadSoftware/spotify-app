@@ -1,4 +1,4 @@
-import type { DupPair, LikedTrack } from './types';
+import type { DupPair, LikedTrack, PlayEntry } from './types';
 
 /**
  * Duplicate detection for liked songs.
@@ -14,6 +14,9 @@ const RE_BRACKETS = /[([{][^)\]}]*[)\]}]/g;
 // Words that mark an edition/version suffix rather than part of the title.
 const RE_EDITION_WORD =
   /\b(remaster|remastered|anniversary|deluxe|expanded|bonus|mono|stereo|remix|remixed|edit|single|version|live|acoustic|instrumental|radio|extended|high|resolution)\b/;
+// Two versions of a song count as the same recording when their lengths are
+// within this. Shared by duplicate finding and by matching plays to liked songs.
+const SAME_RECORDING_MS = 5000;
 
 export function normalizeName(raw: string): string {
   let s = raw.toLowerCase();
@@ -34,7 +37,10 @@ export function normalizeName(raw: string): string {
 export function normalizeArtist(raw: string): string {
   let s = raw.toLowerCase();
   s = s.replace(RE_BRACKETS, ' ');
-  s = s.replace(/\s*(?:feat\.?|ft\.?|featuring|with)\s+.*$/, ' ');
+  // Cut a trailing "feat. X" / "ft. X" / "with X" credit. The word boundary
+  // keeps the cut off names that merely contain those letters: without it
+  // "Soft Cell" and "Soft Machine" both came out as "so", i.e. one artist.
+  s = s.replace(/\s*\b(?:feat\.?|ft\.?|featuring|with)\s+.*$/, ' ');
   s = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
   s = s.replace(/[^\p{L}\p{N}]+/gu, ' ');
   return s.trim();
@@ -111,7 +117,7 @@ export function findDuplicatePairs(
   tracks: LikedTrack[],
   opts: FindOptions = {},
 ): { near: DupPair[]; weak: DupPair[] } {
-  const tolerance = opts.durationToleranceMs ?? 5000;
+  const tolerance = opts.durationToleranceMs ?? SAME_RECORDING_MS;
 
   // A name that normalizes to empty carries no song identity — exclude such
   // tracks up front so they can't form false groups in either tier.
@@ -146,4 +152,100 @@ function byPair(p1: DupPair, p2: DupPair): number {
     p1.a.artist.localeCompare(p2.a.artist) ||
     p1.b.name.localeCompare(p2.b.name)
   );
+}
+
+// ---- plays of another copy of a liked song ----
+
+/** What a play records about its track. A length of 0 means unknown. */
+export interface PlayedTrack {
+  id: string;
+  name: string;
+  artist: string;
+  durationMs: number;
+}
+
+const VARIOUS_ARTISTS = normalizeArtist('Various Artists');
+
+/**
+ * Whether `played` is another copy of the recording the liked `track` holds:
+ * same title and same primary artist after cleanup, and lengths within
+ * SAME_RECORDING_MS unless one is unknown. That is what lets a remaster or a
+ * compilation copy count while a remix or a live take (usually a different
+ * length) stays a different song. A "Various Artists" credit on either side
+ * stands in for the real artist, as it does in the duplicate finder.
+ */
+export function sameRecording(played: PlayedTrack, track: LikedTrack): boolean {
+  const title = normalizeName(track.name);
+  if (!title || normalizeName(played.name) !== title) return false;
+  const artist = normalizeArtist(track.artist);
+  const playedArtist = normalizeArtist(played.artist);
+  // No artist on either side is no evidence of being the same artist.
+  if (!artist && !playedArtist) return false;
+  if (artist !== playedArtist && artist !== VARIOUS_ARTISTS && playedArtist !== VARIOUS_ARTISTS) {
+    return false;
+  }
+  if (played.durationMs > 0 && track.durationMs > 0) {
+    return Math.abs(played.durationMs - track.durationMs) <= SAME_RECORDING_MS;
+  }
+  return true;
+}
+
+/** The track details a play was stored with; null for plays kept before that. */
+function playedTrackOf(e: PlayEntry): PlayedTrack | null {
+  if (typeof e.name !== 'string' || typeof e.artist !== 'string') return null;
+  const ms = typeof e.durationMs === 'number' && e.durationMs > 0 ? e.durationMs : 0;
+  return { id: e.trackId, name: e.name, artist: e.artist, durationMs: ms };
+}
+
+/**
+ * Latest play per liked track, counting a play of another copy of the same
+ * recording (a remaster, a compilation track) as a play of the liked one.
+ * Plays stored without track details match by id only.
+ */
+export function lastPlayedByRecording(
+  liked: readonly LikedTrack[],
+  entries: readonly PlayEntry[],
+): Map<string, string> {
+  const last = new Map<string, string>();
+  const note = (id: string, playedAt: string) => {
+    if (!last.has(id) || playedAt > (last.get(id) ?? '')) last.set(id, playedAt);
+  };
+  // Liked tracks grouped by title, so a play only ever compares against
+  // same-titled songs.
+  const byTitle = new Map<string, LikedTrack[]>();
+  for (const t of liked) {
+    const title = normalizeName(t.name);
+    if (!title) continue;
+    const group = byTitle.get(title);
+    if (group) group.push(t);
+    else byTitle.set(title, [t]);
+  }
+  // One track is played many times; clean its title once.
+  const titles = new Map<string, string>();
+  for (const e of entries) {
+    note(e.trackId, e.playedAt);
+    const played = playedTrackOf(e);
+    if (!played) continue;
+    let title = titles.get(played.id);
+    if (title === undefined) {
+      title = normalizeName(played.name);
+      titles.set(played.id, title);
+    }
+    for (const t of byTitle.get(title) ?? []) {
+      if (t.id !== played.id && sameRecording(played, t)) note(t.id, e.playedAt);
+    }
+  }
+  return last;
+}
+
+/** Liked tracks with no play, in any copy of their recording, within `windowMs`. */
+export function unplayedLiked(
+  liked: readonly LikedTrack[],
+  entries: readonly PlayEntry[],
+  windowMs: number,
+  now = Date.now(),
+): LikedTrack[] {
+  const last = lastPlayedByRecording(liked, entries);
+  const cutoff = now - windowMs;
+  return liked.filter((t) => !(Date.parse(last.get(t.id) ?? '') >= cutoff));
 }

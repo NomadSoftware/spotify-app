@@ -36,7 +36,13 @@ export async function likeTracks(uris: string[]): Promise<void> {
 }
 
 export interface RecentlyPlayedItem {
-  track: { id: string | null; uri: string; name: string; artists: { name: string }[] };
+  track: {
+    id: string | null;
+    uri: string;
+    name: string;
+    artists: { name: string }[];
+    duration_ms?: number;
+  };
   played_at: string;
 }
 

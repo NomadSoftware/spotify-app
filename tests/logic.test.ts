@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
-import { normalizeName, normalizeArtist, artistKey, findDuplicatePairs } from '../src/lib/duplicates.ts';
-import { mergePlays, recentTrackIds, playKey, lastPlayedMap, MAX_ENTRIES } from '../src/lib/historyCore.ts';
+import {
+  normalizeName,
+  normalizeArtist,
+  artistKey,
+  sameRecording,
+  lastPlayedByRecording,
+  unplayedLiked,
+  findDuplicatePairs,
+} from '../src/lib/duplicates.ts';
+import { mergePlays, recentTrackIds, playKey, MAX_ENTRIES } from '../src/lib/historyCore.ts';
 import { chunk, randomSample, neglectBalls, weightedSample } from '../src/lib/util.ts';
 import { mapSavedTrack, type SavedTrackPageItem } from '../src/lib/mapping.ts';
 import {
@@ -9,7 +17,7 @@ import {
   MANAGED_DESCRIPTION,
   type PlaylistCandidate,
 } from '../src/lib/playlistCore.ts';
-import type { LikedTrack } from '../src/lib/types.ts';
+import type { LikedTrack, PlayEntry } from '../src/lib/types.ts';
 
 let passed = 0;
 function test(name: string, fn: () => void): void {
@@ -86,6 +94,14 @@ test('strips featured artists', () => {
   assert.equal(normalizeArtist('Artist A feat. Artist B'), 'artist a');
   assert.equal(normalizeArtist('Artist A ft. B'), 'artist a');
   assert.equal(normalizeArtist('Artist A (with C)'), 'artist a');
+});
+
+test('cuts a featured-artist credit only at the start of a word', () => {
+  // Both of these used to come out as "so", i.e. as one artist.
+  assert.equal(normalizeArtist('Soft Cell'), 'soft cell');
+  assert.equal(normalizeArtist('Soft Machine'), 'soft machine');
+  assert.equal(normalizeArtist('Taylor Swift'), 'taylor swift');
+  assert.notEqual(artistKey({ id: '1', artist: 'Soft Cell' }), artistKey({ id: '2', artist: 'Soft Machine' }));
 });
 
 // ---- findDuplicatePairs ----
@@ -290,15 +306,98 @@ test('neglectBalls: never fewer than one ball, even with a future or unknown dat
   assert.equal(balls.get('no-date'), 1);
 });
 
-test('lastPlayedMap keeps the most recent play per track', () => {
-  const map = lastPlayedMap([
-    { trackId: 'x', playedAt: '2026-01-01' },
-    { trackId: 'x', playedAt: '2026-03-01' },
-    { trackId: 'y', playedAt: '2026-02-01' },
-  ]);
-  assert.equal(map.get('x'), '2026-03-01');
-  assert.equal(map.get('y'), '2026-02-01');
-  assert.equal(map.size, 2);
+// ---- plays of another copy of the same recording ----
+
+const ORIGINAL = track({ id: 'orig', name: 'Blinded by the Light', artist: 'Manfred Mann', durationMs: 240_000 });
+const REMASTER = track({
+  id: 'rem',
+  name: 'Blinded by the Light - 2011 Remaster',
+  artist: 'Manfred Mann',
+  durationMs: 241_200,
+});
+const COMPILATION = track({
+  id: 'comp',
+  name: 'Blinded by the Light',
+  artist: 'Various Artists',
+  durationMs: 240_300,
+});
+const LIVE = track({ id: 'live', name: 'Blinded by the Light - Live', artist: 'Manfred Mann', durationMs: 300_000 });
+const OTHER = track({ id: 'other', name: 'Other Song', artist: 'Someone', durationMs: 100_000 });
+
+/** A play as syncHistory stores it; `withDetails: false` gives an older entry. */
+function play(of: LikedTrack, playedAt: string, withDetails = true): PlayEntry {
+  return withDetails
+    ? { trackId: of.id, playedAt, name: of.name, artist: of.artist, durationMs: of.durationMs }
+    : { trackId: of.id, playedAt };
+}
+
+test('sameRecording: a remaster or a compilation copy is the same recording', () => {
+  assert.ok(sameRecording(REMASTER, ORIGINAL));
+  assert.ok(sameRecording(COMPILATION, ORIGINAL));
+  // An unknown length on either side is not held against it.
+  assert.ok(sameRecording({ ...REMASTER, durationMs: 0 }, ORIGINAL));
+  assert.ok(sameRecording(REMASTER, { ...ORIGINAL, durationMs: 0 }));
+});
+
+test('sameRecording: another length, title or artist is another recording', () => {
+  assert.ok(!sameRecording(LIVE, ORIGINAL));
+  assert.ok(!sameRecording({ ...LIVE, name: 'Do Wah Diddy Diddy', durationMs: 240_000 }, ORIGINAL));
+  // Springsteen wrote it; that doesn't make his recording the same one.
+  assert.ok(!sameRecording({ ...LIVE, name: 'Blinded by the Light', artist: 'Bruce Springsteen' }, ORIGINAL));
+  // No artist on either side is no evidence of anything.
+  assert.ok(!sameRecording({ ...COMPILATION, artist: '' }, { ...ORIGINAL, artist: '' }));
+});
+
+test('sameRecording: a "Various Artists" credit stands in for the real artist on either side', () => {
+  assert.ok(sameRecording(COMPILATION, ORIGINAL));
+  assert.ok(sameRecording({ ...COMPILATION, artist: 'Manfred Mann' }, { ...ORIGINAL, artist: 'Various Artists' }));
+});
+
+test('mergePlays keeps the track details stored with a play', () => {
+  const [kept] = mergePlays([], [play(REMASTER, '2026-12-20T10:00:00Z')]);
+  assert.equal(kept.name, REMASTER.name);
+  assert.equal(kept.artist, REMASTER.artist);
+  assert.equal(kept.durationMs, REMASTER.durationMs);
+});
+
+test('lastPlayedByRecording counts a play of a remaster as a play of the liked original', () => {
+  const last = lastPlayedByRecording([ORIGINAL, OTHER], [play(REMASTER, '2026-12-20T10:00:00Z')]);
+  assert.equal(last.get('orig'), '2026-12-20T10:00:00Z');
+  assert.equal(last.get('rem'), '2026-12-20T10:00:00Z'); // its own id is kept too
+  assert.ok(!last.has('other'));
+});
+
+test('lastPlayedByRecording keeps the latest play across all versions', () => {
+  const entries = [
+    play(REMASTER, '2026-12-10T10:00:00Z'),
+    play(ORIGINAL, '2026-12-18T10:00:00Z'), // by id: newest so far
+    play(COMPILATION, '2026-12-15T10:00:00Z'),
+  ];
+  assert.equal(lastPlayedByRecording([ORIGINAL], entries).get('orig'), '2026-12-18T10:00:00Z');
+  entries[1].playedAt = '2026-12-12T10:00:00Z'; // now the compilation play is the newest
+  assert.equal(lastPlayedByRecording([ORIGINAL], entries).get('orig'), '2026-12-15T10:00:00Z');
+});
+
+test('lastPlayedByRecording: plays stored without track details match by id only', () => {
+  const last = lastPlayedByRecording([ORIGINAL], [play(REMASTER, '2026-12-20T10:00:00Z', false)]);
+  assert.ok(!last.has('orig'));
+  assert.equal(last.get('rem'), '2026-12-20T10:00:00Z');
+});
+
+test('lastPlayedByRecording gives both liked copies of one recording the play', () => {
+  const secondCopy = track({ id: 'dup', name: 'Blinded by the Light', artist: 'Manfred Mann', durationMs: 240_100 });
+  const last = lastPlayedByRecording([ORIGINAL, secondCopy], [play(REMASTER, '2026-12-20T10:00:00Z')]);
+  assert.equal(last.get('orig'), '2026-12-20T10:00:00Z');
+  assert.equal(last.get('dup'), '2026-12-20T10:00:00Z');
+});
+
+test('unplayedLiked leaves out a liked song whose other version was played in the window', () => {
+  const now = Date.parse('2026-12-26T12:00:00Z');
+  const week = 7 * DAY;
+  assert.deepEqual(unplayedLiked([ORIGINAL, OTHER], [play(REMASTER, '2026-12-24T10:00:00Z')], week, now).map((t) => t.id), ['other']);
+  // Outside the window it is a candidate again, and a live take never counted.
+  assert.equal(unplayedLiked([ORIGINAL, OTHER], [play(REMASTER, '2026-12-01T10:00:00Z')], week, now).length, 2);
+  assert.equal(unplayedLiked([ORIGINAL, OTHER], [play(LIVE, '2026-12-24T10:00:00Z')], week, now).length, 2);
 });
 
 // ---- lottery: the draw ----

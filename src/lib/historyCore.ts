@@ -1,7 +1,9 @@
 import type { PlayEntry } from './types';
 
-// Cap stored entries (~15000 plays ≈ a year of heavy listening) so localStorage
-// never overflows its ~5 MB budget.
+// Cap stored entries (~15000 plays ≈ a year of heavy listening) to keep
+// localStorage inside its ~5 MB budget. Each entry also carries its track's
+// name, artist and length (for matching plays to liked songs), which puts a
+// full cap near 2.4 MB for typical titles, 4 MB for very long ones.
 export const MAX_ENTRIES = 15000;
 
 export function playKey(e: PlayEntry): string {
@@ -27,14 +29,4 @@ export function recentTrackIds(entries: PlayEntry[], windowMs: number, now = Dat
     if (Date.parse(e.playedAt) >= cutoff) ids.add(e.trackId);
   }
   return ids;
-}
-
-/** trackId → most recent recorded play (ISO). Tracks with no recorded plays are absent. */
-export function lastPlayedMap(entries: PlayEntry[]): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const e of entries) {
-    const prev = map.get(e.trackId);
-    if (!prev || e.playedAt > prev) map.set(e.trackId, e.playedAt);
-  }
-  return map;
 }

@@ -38,7 +38,7 @@ export function rememberNames(names: TrackNames): TrackNames {
 }
 
 // Re-export pure helpers so UI modules can import everything from here.
-export { mergePlays, recentTrackIds, playKey, lastPlayedMap, MAX_ENTRIES } from './historyCore';
+export { mergePlays, recentTrackIds, playKey, MAX_ENTRIES } from './historyCore';
 
 // ---- storage + syncing ----
 
@@ -111,7 +111,15 @@ export async function syncHistory(): Promise<number> {
     const names: TrackNames = {};
     for (const it of res.items) {
       if (!it.track.id) continue;
-      plays.push({ trackId: it.track.id, playedAt: it.played_at });
+      plays.push({
+        trackId: it.track.id,
+        playedAt: it.played_at,
+        // Kept so a play of a remaster or compilation copy can count as a
+        // play of the liked version (see sameRecording).
+        name: it.track.name,
+        artist: it.track.artists?.[0]?.name ?? '',
+        durationMs: it.track.duration_ms,
+      });
       if (it.track.name) {
         names[it.track.id] = `${it.track.name} — ${it.track.artists?.[0]?.name ?? ''}`.trim();
       }

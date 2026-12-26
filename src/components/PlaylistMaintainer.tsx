@@ -6,8 +6,8 @@ import {
   resolveManagedPlaylist,
 } from '../lib/playlist';
 import type { PlaylistCandidate, Resolution, UnresolvedReason } from '../lib/playlistCore';
-import { lastPlayedMap, loadHistory, recentTrackIds } from '../lib/history';
-import { artistKey } from '../lib/duplicates';
+import { artistKey, lastPlayedByRecording, unplayedLiked } from '../lib/duplicates';
+import { loadHistory, recentTrackIds } from '../lib/history';
 import { neglectBalls, randomSample, weightedSample } from '../lib/util';
 import { getLikedTracks } from '../lib/likedCache';
 import type { LikedTrack, PlayEntry } from '../lib/types';
@@ -139,7 +139,9 @@ export default function PlaylistMaintainer() {
 
   const windowMs = settings.windowDays * 24 * 60 * 60_000;
   const recent = recentTrackIds(history, windowMs);
-  const candidates = (liked ?? []).filter((t) => !recent.has(t.id));
+  // Counted the way the refresh counts: a play of another copy of the same
+  // recording counts as a play of the liked one.
+  const candidates = liked ? unplayedLiked(liked, history, windowMs) : [];
 
   const refreshPlaylist = async () => {
     setBusy(true);
@@ -154,9 +156,11 @@ export default function PlaylistMaintainer() {
       const playlist = r.playlist;
       // Fresh history at refresh time, not the mount-time snapshot.
       const historyNow = loadHistory();
-      const lastPlayed = lastPlayedMap(historyNow);
-      const recent = recentTrackIds(historyNow, windowMs);
-      const pool = (liked ?? []).filter((t) => !recent.has(t.id));
+      // A play of another copy of the same recording (a remaster, a
+      // compilation track) counts as a play of the liked one, for the window
+      // and for the days-unplayed weighting alike.
+      const lastPlayed = lastPlayedByRecording(liked ?? [], historyNow);
+      const pool = unplayedLiked(liked ?? [], historyNow, windowMs);
 
       // Every candidate is in the hopper; the weighting only decides how many
       // balls it holds. Draw order favours the most neglected, so the picks
@@ -247,7 +251,8 @@ export default function PlaylistMaintainer() {
       <p className="muted">
         Keeps a playlist filled with liked songs you haven't heard in a while. Which songs count as
         "heard" comes from the local play history — see the <strong>Play history</strong> tab for
-        coverage.
+        coverage. Hearing another copy of the same recording, such as a remaster or a compilation
+        track, counts as hearing the version you liked.
       </p>
 
       <div className="settings-grid">
