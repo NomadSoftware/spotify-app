@@ -18,7 +18,6 @@ interface Settings {
   size: number;
   windowDays: number;
   neglectFirst: boolean;
-  autoRefresh: boolean;
   lastRefreshTs: number;
 }
 
@@ -33,7 +32,6 @@ const DEFAULTS: Settings = {
   size: 50,
   windowDays: 7,
   neglectFirst: true,
-  autoRefresh: true,
   lastRefreshTs: 0,
 };
 
@@ -54,7 +52,6 @@ function loadSettings(): Settings {
       size: clampNumber(parsed.size, 10, 200, DEFAULTS.size),
       windowDays: clampNumber(parsed.windowDays, 1, 30, DEFAULTS.windowDays),
       neglectFirst: typeof parsed.neglectFirst === 'boolean' ? parsed.neglectFirst : DEFAULTS.neglectFirst,
-      autoRefresh: typeof parsed.autoRefresh === 'boolean' ? parsed.autoRefresh : DEFAULTS.autoRefresh,
       lastRefreshTs: clampNumber(parsed.lastRefreshTs, 0, Number.MAX_SAFE_INTEGER, 0),
     };
   } catch (err) {
@@ -71,10 +68,9 @@ export default function PlaylistMaintainer() {
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [playlistUrl, setPlaylistUrl] = useState<string | null>(null);
-  // A playlist only becomes "resolved" by being found or explicitly chosen.
-  // Looking for it never creates one — that used to produce a new playlist
-  // every time the stored id was missing.
-  const [resolved, setResolved] = useState(false);
+  // A playlist only becomes usable by being found or explicitly chosen —
+  // looking for it never creates one. `unresolved` holds the question to ask
+  // when that lookup didn't settle on exactly one.
   const [unresolved, setUnresolved] = useState<Unresolved | null>(null);
 
   // Persist settings in an effect, not inside the state updater: updaters
@@ -96,10 +92,8 @@ export default function PlaylistMaintainer() {
     if (r.kind === 'resolved') {
       setUnresolved(null);
       setPlaylistUrl(r.playlist.url);
-      setResolved(true);
       return;
     }
-    setResolved(false);
     setUnresolved({ reason: r.kind, candidates: 'candidates' in r ? r.candidates : [] });
   };
 
@@ -162,7 +156,6 @@ export default function PlaylistMaintainer() {
       await replacePlaylistItems(playlist.id, picked.map((t) => t.uri));
       update({ lastRefreshTs: Date.now() });
       setPlaylistUrl(playlist.url);
-      setResolved(true);
       setUnresolved(null);
       if (picked.length === 0) {
         setStatus('No candidates available — every liked song was played within the window.');
@@ -179,17 +172,6 @@ export default function PlaylistMaintainer() {
       setBusy(false);
     }
   };
-
-  // Auto-refresh once the playlist is resolved and went stale (12h). Also
-  // fires when a playlist is chosen or created, unless this browser refreshed
-  // recently — so a new playlist gets filled straight away.
-  useEffect(() => {
-    const staleMs = 12 * 60 * 60_000;
-    if (resolved && settings.autoRefresh && Date.now() - settings.lastRefreshTs > staleMs && liked && !busy) {
-      void refreshPlaylist();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolved, liked]);
 
   const searchAgain = async () => {
     setBusy(true);
@@ -208,7 +190,6 @@ export default function PlaylistMaintainer() {
     try {
       const playlist = await adoptManagedPlaylist(ref);
       setUnresolved(null);
-      setResolved(true);
       setPlaylistUrl(playlist.url);
       setStatus(`Now keeping "${playlist.name}" updated.`);
     } finally {
@@ -220,12 +201,12 @@ export default function PlaylistMaintainer() {
     setBusy(true);
     try {
       const playlist = await createManagedPlaylist(settings.name);
-      // Force the auto-refresh below to fill the new (empty) playlist now.
-      update({ lastRefreshTs: 0 });
       setUnresolved(null);
-      setResolved(true);
       setPlaylistUrl(playlist.url);
       setStatus(`Created "${playlist.name}".`);
+      // Fill the new playlist right away. This used to ride on the auto-refresh
+      // that fired when the tab opened; now it's part of the explicit create.
+      if (liked) await refreshPlaylist();
     } finally {
       setBusy(false);
     }
@@ -281,14 +262,6 @@ export default function PlaylistMaintainer() {
           />
           Neglect-first: half the playlist from your 100 least-heard songs
         </label>
-        <label className="checkbox">
-          <input
-            type="checkbox"
-            checked={settings.autoRefresh}
-            onChange={(e) => update({ autoRefresh: e.target.checked })}
-          />
-          Auto-refresh when opening the app (if older than 12h)
-        </label>
       </div>
       {settings.neglectFirst && (
         <p className="muted hint">
@@ -337,9 +310,16 @@ export default function PlaylistMaintainer() {
           onSearchAgain={() => void searchAgain()}
         />
       ) : (
-        <button className="btn btn-primary" onClick={() => void refreshPlaylist()} disabled={busy || !liked}>
-          {busy ? 'Working…' : 'Refresh playlist now'}
-        </button>
+        <>
+          <p className="muted">
+            {settings.lastRefreshTs > 0
+              ? `Last updated ${new Date(settings.lastRefreshTs).toLocaleString()}.`
+              : 'This playlist has not been refreshed yet.'}
+          </p>
+          <button className="btn btn-primary" onClick={() => void refreshPlaylist()} disabled={busy || !liked}>
+            {busy ? 'Working…' : 'Refresh playlist now'}
+          </button>
+        </>
       )}
     </section>
   );
