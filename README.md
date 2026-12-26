@@ -19,7 +19,8 @@ Authorization Code + PKCE.
 
 1. **Create a Spotify app** at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard).
    - Per Spotify's February 2026 rules, Development Mode requires a **Premium**
-     account and allows up to **25 users** — fine for personal use.
+     account and allows up to **5 users** besides the owner, each added on the
+     app's User Management page.
 2. **Register the redirect URI** in the app settings (exact match required):
 
    ```
