@@ -1,9 +1,12 @@
 import { fetchRecentlyPlayed } from './tracks';
-import { mergePlays, MAX_ENTRIES } from './historyCore';
-import type { PlayEntry } from './types';
+import { mergePlays, MAX_ENTRIES, nextPlayedTracks } from './historyCore';
+import type { PlayEntry, PlayedTrack, PlayedTracks } from './types';
 
 const HISTORY_KEY = 'sp.history';
 const NAMES_KEY = 'sp.trackNames';
+// trackId → name, artist and length, one record per track. Lets a play be
+// matched to a liked copy of the same recording under another id.
+const PLAYED_KEY = 'sp.playedTracks';
 
 // trackId → "Name — Artist". Captured from recently-played at sync time and
 // backfilled via single-track lookups; also served by the liked-library cache.
@@ -37,8 +40,50 @@ export function rememberNames(names: TrackNames): TrackNames {
   return merged;
 }
 
+// ---- played-track details (one record per track) ----
+
+function isPlayedTrack(v: unknown): v is PlayedTrack {
+  if (!v || typeof v !== 'object') return false;
+  const t = v as Record<string, unknown>;
+  return typeof t.name === 'string' && typeof t.artist === 'string' && typeof t.durationMs === 'number';
+}
+
+export function loadPlayedTracks(): PlayedTracks {
+  try {
+    const raw = localStorage.getItem(PLAYED_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: PlayedTracks = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (isPlayedTrack(v)) out[k] = { name: v.name, artist: v.artist, durationMs: v.durationMs };
+    }
+    return out;
+  } catch (err) {
+    console.error('[history] failed to parse stored track details; ignoring them', err);
+    return {};
+  }
+}
+
+/**
+ * Bring the stored table in line with `entries` and add newly seen tracks:
+ * one read and at most one write per sync. Called after the history itself is
+ * saved, so details are never kept for plays that failed to save.
+ */
+function rememberPlayedTracks(entries: PlayEntry[], seen: PlayedTracks): void {
+  const next = nextPlayedTracks(loadPlayedTracks(), entries, seen);
+  if (!next) return;
+  try {
+    localStorage.setItem(PLAYED_KEY, JSON.stringify(next));
+  } catch (err) {
+    // The table keeps its old contents. Those plays still match by id, and
+    // the details come round again the next time the track plays. Logged
+    // rather than thrown: the history itself saved, so nothing was lost.
+    console.error('[history] could not save the track details', err);
+  }
+}
+
 // Re-export pure helpers so UI modules can import everything from here.
-export { mergePlays, recentTrackIds, playKey, lastPlayedMap, MAX_ENTRIES } from './historyCore';
+export { mergePlays, recentTrackIds, playKey, MAX_ENTRIES } from './historyCore';
 
 // ---- storage + syncing ----
 
@@ -74,6 +119,7 @@ export function saveHistory(entries: PlayEntry[]): void {
 
 export function clearHistory(): void {
   localStorage.removeItem(HISTORY_KEY);
+  localStorage.removeItem(PLAYED_KEY);
 }
 
 // ---- change notification (polling lives in App; views subscribe) ----
@@ -104,27 +150,42 @@ export async function syncHistory(): Promise<number> {
   let entries = loadHistory();
   const before = entries.length;
   let oldestSeenMs: number | undefined;
-  for (let page = 0; page < 4; page++) {
-    const res = await fetchRecentlyPlayed({ limit: 50, before: oldestSeenMs });
-    if (res.items.length === 0) break;
-    const plays: PlayEntry[] = [];
-    const names: TrackNames = {};
-    for (const it of res.items) {
-      if (!it.track.id) continue;
-      plays.push({ trackId: it.track.id, playedAt: it.played_at });
-      if (it.track.name) {
-        names[it.track.id] = `${it.track.name} — ${it.track.artists?.[0]?.name ?? ''}`.trim();
+  try {
+    for (let page = 0; page < 4; page++) {
+      const res = await fetchRecentlyPlayed({ limit: 50, before: oldestSeenMs });
+      if (res.items.length === 0) break;
+      const plays: PlayEntry[] = [];
+      const names: TrackNames = {};
+      const details: PlayedTracks = {};
+      for (const it of res.items) {
+        if (!it.track.id) continue;
+        plays.push({ trackId: it.track.id, playedAt: it.played_at });
+        if (it.track.name) {
+          names[it.track.id] = `${it.track.name} — ${it.track.artists?.[0]?.name ?? ''}`.trim();
+        }
+        if (it.track.name && it.track.duration_ms) {
+          details[it.track.id] = {
+            name: it.track.name,
+            artist: it.track.artists?.[0]?.name ?? '',
+            durationMs: it.track.duration_ms,
+          };
+        }
       }
+      entries = mergePlays(entries, plays);
+      if (Object.keys(names).length > 0) rememberNames(names);
+      const kept = entries.slice(0, MAX_ENTRIES);
+      saveHistory(kept);
+      rememberPlayedTracks(kept, details);
+      const oldestInPage = res.items[res.items.length - 1].played_at;
+      const oldestInPageMs = Date.parse(oldestInPage);
+      if (oldestSeenMs === undefined || oldestInPageMs < oldestSeenMs) oldestSeenMs = oldestInPageMs;
+      if (res.items.length < 50) break;
     }
-    entries = mergePlays(entries, plays);
-    if (Object.keys(names).length > 0) rememberNames(names);
-    saveHistory(entries.slice(0, MAX_ENTRIES));
-    const oldestInPage = res.items[res.items.length - 1].played_at;
-    const oldestInPageMs = Date.parse(oldestInPage);
-    if (oldestSeenMs === undefined || oldestInPageMs < oldestSeenMs) oldestSeenMs = oldestInPageMs;
-    if (res.items.length < 50) break;
+  } finally {
+    // Pages are saved as they arrive, so the views hear about them even when a
+    // later page fails.
+    notifyHistoryChanged();
   }
-  notifyHistoryChanged();
   return entries.length - before;
 }
 

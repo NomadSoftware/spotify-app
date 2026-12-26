@@ -30,6 +30,15 @@ export interface PlayEntry {
   playedAt: string; // ISO timestamp
 }
 
+/** What is known about a played track, kept once per track (see `sameRecording`). */
+export interface PlayedTrack {
+  name: string;
+  artist: string;
+  durationMs: number; // 0 = unknown
+}
+
+export type PlayedTracks = Record<string, PlayedTrack>;
+
 export interface SpotifyProfile {
   id: string;
   display_name: string | null;
