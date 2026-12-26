@@ -28,12 +28,16 @@ export interface DupPair {
 export interface PlayEntry {
   trackId: string;
   playedAt: string; // ISO timestamp
-  // Track details, kept so a play can be matched to a liked copy of the same
-  // recording under another id (see `sameRecording`). Absent on older entries.
-  name?: string;
-  artist?: string;
-  durationMs?: number;
 }
+
+/** What is known about a played track, kept once per track (see `sameRecording`). */
+export interface PlayedTrack {
+  name: string;
+  artist: string;
+  durationMs: number; // 0 = unknown
+}
+
+export type PlayedTracks = Record<string, PlayedTrack>;
 
 export interface SpotifyProfile {
   id: string;

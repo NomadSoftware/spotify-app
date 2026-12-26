@@ -1,9 +1,7 @@
-import type { PlayEntry } from './types';
+import type { PlayEntry, PlayedTracks } from './types';
 
-// Cap stored entries (~15000 plays ≈ a year of heavy listening) to keep
-// localStorage inside its ~5 MB budget. Each entry also carries its track's
-// name, artist and length (for matching plays to liked songs), which puts a
-// full cap near 2.4 MB for typical titles, 4 MB for very long ones.
+// Cap stored entries (~15000 plays ≈ a year of heavy listening) so localStorage
+// never overflows its ~5 MB budget.
 export const MAX_ENTRIES = 15000;
 
 export function playKey(e: PlayEntry): string {
@@ -29,4 +27,23 @@ export function recentTrackIds(entries: PlayEntry[], windowMs: number, now = Dat
     if (Date.parse(e.playedAt) >= cutoff) ids.add(e.trackId);
   }
   return ids;
+}
+
+/**
+ * The played-track details still needed by `entries`. Called once the
+ * history is at its cap, so the per-track table shrinks along with the
+ * history it serves. `changed` is false when nothing was dropped.
+ */
+export function retainPlayedTracks(
+  details: PlayedTracks,
+  entries: readonly PlayEntry[],
+): { kept: PlayedTracks; changed: boolean } {
+  const wanted = new Set(entries.map((e) => e.trackId));
+  const kept: PlayedTracks = {};
+  let changed = false;
+  for (const [id, info] of Object.entries(details)) {
+    if (wanted.has(id)) kept[id] = info;
+    else changed = true;
+  }
+  return { kept, changed };
 }

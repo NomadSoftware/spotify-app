@@ -78,16 +78,19 @@ environment when building outside this machine.
   per call). Undo re-likes via `PUT /me/library` — note Spotify doesn't restore
   the original "added" date.
 - **Play history**: on open + every 5 minutes while the tab is open, the app pulls
-  `GET /me/player/recently-played` and merges `{trackId, playedAt, name, artist,
-  durationMs}` tuples into
-  localStorage (deduped, newest first, capped at 15 000 entries). Gaps accumulate
+  `GET /me/player/recently-played` and merges `{trackId, playedAt}` tuples into
+  localStorage (deduped, newest first, capped at 15 000 entries). The name,
+  artist and length of each played track is kept once per track, so a play can
+  be matched to a liked copy of the same recording. Gaps accumulate
   while the tab is closed — plays older than ~24h can't be backfilled, so the
   History tab shows your coverage window honestly.
 - **Playlist**: candidates = liked songs − tracks played within the window. A
   play of another copy of the same recording counts as playing the liked one:
-  same title and artist (after cleanup), lengths within 5 seconds. So a
-  remaster or compilation track counts and a remix or live take usually does
-  not. Plays recorded before track details were kept match by id only.
+  same title and artist (after cleanup), same kind of performance, lengths
+  within 5 seconds. So a remaster or compilation track counts, while a live,
+  acoustic or instrumental version or a re-record does not, however close its
+  length. A "Various Artists" credit stands in for the real artist. A play
+  whose track is known only by its id matches by id only.
   `PUT /playlists/{id}/items` replaces the playlist's contents (≤100 URIs per
   call). Candidates are drawn as a lottery. With **Weighted by neglect**
   (default) a song gets one ball on its first day outside the window and one
