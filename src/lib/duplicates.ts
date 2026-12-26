@@ -17,11 +17,19 @@ const RE_EDITION_WORD =
 // Within those markers, the words that make a title another performance of
 // the song rather than another release of the same recording.
 const RE_PERFORMANCE =
-  /\b(live|acoustic|a ?cappella|instrumental|inst|remixed|remix|demo|karaoke|versions?|ver)\b/g;
-// "… Version" still only names the release when it says which one; any other
-// version ("Taylor's Version", "Piano Version") is another performance.
-const RE_RELEASE_VERSION = /\b(?:album|original|radio|single|extended|mono|stereo)\s+(?:versions?|ver)\b/g;
-const PERFORMANCE_ALIASES: Record<string, string> = { instrumental: 'inst', remixed: 'remix' };
+  /\b(live|acoustic|a ?cappella|acapella|instrumental|inst|remixed|remix|demo|karaoke|unplugged|session|stripped|alternate|alternative|outtake|reprise|en vivo|no vocals|backing track)\b/g;
+// A "Version" names the release when the same marker says which one (a release
+// word or a year: "Remastered LP Version", "2011 Remastered Version", "Deluxe
+// Version"). Any other version ("Taylor's Version", "Piano Version") is another
+// performance.
+const RE_RELEASE =
+  /\b(?:remaster(?:ed)?|anniversary|deluxe|expanded|bonus|mono|stereo|edit(?:ed)?|single|radio|extended|high|resolution|lp|ep|inch|45|digital|album|original)\b|\b(?:19|20)\d{2}\b/;
+const RE_VERSION = /\b(?:versions?|versi[oó]n|ver)\b/;
+const PERFORMANCE_ALIASES: Record<string, string> = {
+  instrumental: 'inst',
+  remixed: 'remix',
+  acapella: 'acappella',
+};
 // Two versions of a song count as the same recording when their lengths are
 // within this. Shared by duplicate finding and by matching plays to liked songs.
 const SAME_RECORDING_MS = 5000;
@@ -36,9 +44,10 @@ function splitTitle(raw: string): { name: string; editions: string[] } {
   const editions = Array.from(s.matchAll(RE_BRACKETS), (m) => m[0]);
   s = s.replace(RE_BRACKETS, ' ');
   // Cut trailing " - something" when the something looks like an edition
-  // marker (e.g. "- 2011 Remaster", "- Mono Version"), repeatedly.
+  // marker (e.g. "- 2011 Remaster", "- Mono Version"), repeatedly. The dash
+  // may be a hyphen, an en dash or an em dash.
   for (;;) {
-    const m = s.match(/^(.*?)\s+[-–]\s+(\S.*)$/);
+    const m = s.match(/^(.*?)\s+[-–\u2014]\s+(\S.*)$/);
     if (!m) break;
     if (RE_EDITION_WORD.test(m[2]) || /\b(19|20)\d{2}\b/.test(m[2])) {
       editions.push(m[2]);
@@ -53,14 +62,16 @@ function splitTitle(raw: string): { name: string; editions: string[] } {
  * The kinds of performance a title marks it as: live, acoustic, instrumental,
  * remix. Empty for a plain studio recording. Two titles are the same
  * recording only when these agree, so "Song (Instrumental)" beside "Song" is
- * never one recording just because the lengths happen to match.
+ * never one recording just because the lengths happen to match. A marker the
+ * rule doesn't know is taken as naming the release, so the lengths decide.
  */
 export function performancesOf(raw: string): string[] {
   const found = new Set<string>();
   for (const edition of splitTitle(raw).editions) {
-    for (const m of edition.replace(RE_RELEASE_VERSION, ' ').matchAll(RE_PERFORMANCE)) {
+    if (RE_VERSION.test(edition) && !RE_RELEASE.test(edition)) found.add('version');
+    for (const m of edition.matchAll(RE_PERFORMANCE)) {
       const word = m[1].replace(/\s+/g, '');
-      found.add(word.startsWith('ver') ? 'version' : (PERFORMANCE_ALIASES[word] ?? word));
+      found.add(PERFORMANCE_ALIASES[word] ?? word);
     }
   }
   // "Acoustic Version" is already described as acoustic.
@@ -194,8 +205,6 @@ function byPair(p1: DupPair, p2: DupPair): number {
 
 // ---- plays of another copy of a liked song ----
 
-// ---- plays of another copy of a liked song ----
-
 const VARIOUS_ARTISTS = normalizeArtist('Various Artists');
 
 /** The parts of a track that decide whether two titles are one recording. */
@@ -310,6 +319,15 @@ export function lastPlayedByRecording(
   return last;
 }
 
+/** Liked tracks whose latest play (`last`, from lastPlayedByRecording) is older than `cutoff`, or absent. */
+export function notPlayedSince(
+  liked: readonly LikedTrack[],
+  last: ReadonlyMap<string, string>,
+  cutoff: number,
+): LikedTrack[] {
+  return liked.filter((t) => !(Date.parse(last.get(t.id) ?? '') >= cutoff));
+}
+
 /** Liked tracks with no play, in any copy of their recording, within `windowMs`. */
 export function unplayedLiked(
   liked: readonly LikedTrack[],
@@ -318,7 +336,5 @@ export function unplayedLiked(
   details: Readonly<PlayedTracks> = {},
   now = Date.now(),
 ): LikedTrack[] {
-  const last = lastPlayedByRecording(liked, entries, details);
-  const cutoff = now - windowMs;
-  return liked.filter((t) => !(Date.parse(last.get(t.id) ?? '') >= cutoff));
+  return notPlayedSince(liked, lastPlayedByRecording(liked, entries, details), now - windowMs);
 }

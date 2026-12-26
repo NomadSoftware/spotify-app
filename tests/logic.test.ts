@@ -9,7 +9,13 @@ import {
   unplayedLiked,
   findDuplicatePairs,
 } from '../src/lib/duplicates.ts';
-import { mergePlays, recentTrackIds, playKey, retainPlayedTracks, MAX_ENTRIES } from '../src/lib/historyCore.ts';
+import {
+  mergePlays,
+  recentTrackIds,
+  playKey,
+  nextPlayedTracks,
+  MAX_ENTRIES,
+} from '../src/lib/historyCore.ts';
 import { chunk, randomSample, neglectBalls, weightedSample } from '../src/lib/util.ts';
 import { mapSavedTrack, type SavedTrackPageItem } from '../src/lib/mapping.ts';
 import {
@@ -345,21 +351,41 @@ test('performancesOf: what a title says about the performance', () => {
   assert.deepEqual(performancesOf('Song Name - Mono / Stereo Version'), []);
   assert.deepEqual(performancesOf('Song Name (Radio Edit)'), []);
   assert.deepEqual(performancesOf('Song Name (Single Version)'), []);
+  // Real Spotify titles: a "Version" that only names the release.
+  assert.deepEqual(performancesOf('Song Name (2011 Remastered Version)'), []);
+  assert.deepEqual(performancesOf('I Want To Know What Love Is - Remastered LP Version'), []);
+  assert.deepEqual(performancesOf('Music Of The Earth (LP Version)'), []);
+  assert.deepEqual(performancesOf('Shenandoah - LP Version'), []);
+  assert.deepEqual(performancesOf('Song Name - Deluxe Version'), []);
+  assert.deepEqual(performancesOf('Song Name (45 Version)'), []);
+  assert.deepEqual(performancesOf('Cortez the Killer - 1991 Live LP Version'), ['live']);
   // A word in the song's own title is not a marker.
   assert.deepEqual(performancesOf('Live Forever'), []);
   assert.deepEqual(performancesOf('Live Forever - Remastered 2009'), []);
+  assert.deepEqual(performancesOf('Version of Love'), []);
+  // An em dash before the marker works like a hyphen.
+  assert.deepEqual(performancesOf('Song Name \u2014 2011 Remaster'), []);
+  assert.deepEqual(performancesOf('Song Name \u2014 Live at Wembley'), ['live']);
+  assert.equal(normalizeName('Song Name \u2014 2011 Remaster'), 'song name');
   // Another performance of the song.
   assert.deepEqual(performancesOf('Blinded by the Light - Live'), ['live']);
   assert.deepEqual(performancesOf('Song Name (Live at Wembley)'), ['live']);
+  assert.deepEqual(performancesOf('Song Name (MTV Unplugged)'), ['unplugged']);
+  assert.deepEqual(performancesOf('Song Name (BBC Session)'), ['session']);
+  assert.deepEqual(performancesOf('Song Name (Stripped)'), ['stripped']);
+  assert.deepEqual(performancesOf('Song Name (Alternate Take)'), ['alternate']);
+  assert.deepEqual(performancesOf('Song Name (Outtake)'), ['outtake']);
+  assert.deepEqual(performancesOf('Song Name (Demo)'), ['demo']);
   assert.deepEqual(performancesOf('Song Name - Acoustic Version'), ['acoustic']);
   assert.deepEqual(performancesOf('Song Name (Acoustic)'), ['acoustic']);
   assert.deepEqual(performancesOf('Song Name (Instrumental)'), ['inst']);
   assert.deepEqual(performancesOf('Song Name (Inst.)'), ['inst']);
   assert.deepEqual(performancesOf('Song Name (Remix)'), ['remix']);
   assert.deepEqual(performancesOf('Song Name (Remixed 2011)'), ['remix']);
+  assert.deepEqual(performancesOf('Song Name (Acapella)'), ['acappella']);
   assert.deepEqual(performancesOf("Love Story (Taylor's Version)"), ['version']);
   assert.deepEqual(performancesOf('Song Name (Japanese Ver.)'), ['version']);
-  assert.deepEqual(performancesOf('Song Name (Demo)'), ['demo']);
+  assert.deepEqual(performancesOf('Song Name (Versión Española)'), ['version']);
 });
 
 test('sameRecording: a remaster or a compilation copy is the same recording', () => {
@@ -382,6 +408,15 @@ test('sameRecording: another performance of the song is another recording, howev
   assert.ok(sameRecording(wembley, LIVE));
 });
 
+test('sameRecording: a release named with "Version" is still the same recording', () => {
+  const copy = (name: string): PlayedTrack => ({ name, artist: 'Manfred Mann', durationMs: 241_000 });
+  assert.ok(sameRecording(copy('Blinded by the Light - Remastered LP Version'), ORIGINAL));
+  assert.ok(sameRecording(copy('Blinded by the Light (2011 Remastered Version)'), ORIGINAL));
+  assert.ok(sameRecording(copy('Blinded by the Light \u2014 2011 Remaster'), ORIGINAL));
+  // while an unplugged take is another performance
+  assert.ok(!sameRecording(copy('Blinded by the Light (MTV Unplugged)'), ORIGINAL));
+});
+
 test('sameRecording: another length, title or artist is another recording', () => {
   assert.ok(!sameRecording(asPlayed(LIVE), ORIGINAL));
   assert.ok(!sameRecording(asPlayed({ ...LIVE, name: 'Do Wah Diddy Diddy', durationMs: 240_000 }), ORIGINAL));
@@ -397,14 +432,24 @@ test('sameRecording: a "Various Artists" credit stands in for the real artist, o
   assert.ok(sameRecording(asPlayed({ ...COMPILATION, artist: 'Manfred Mann' }), { ...ORIGINAL, artist: 'Various Artists' }));
   // Two such credits say nothing about each other.
   assert.ok(!sameRecording(asPlayed(COMPILATION), { ...ORIGINAL, artist: 'Various Artists' }));
+  // Nor does a missing artist on either side.
+  assert.ok(!sameRecording(asPlayed({ ...COMPILATION, artist: '' }), ORIGINAL));
+  assert.ok(!sameRecording(asPlayed(COMPILATION), { ...ORIGINAL, artist: '' }));
 });
 
-test('retainPlayedTracks keeps only the tracks still in the history', () => {
-  const trimmed = retainPlayedTracks(DETAILS, [play('rem', '2026-12-20T10:00:00Z')]);
-  assert.deepEqual(Object.keys(trimmed.kept), ['rem']);
-  assert.ok(trimmed.changed);
-  const untouched = retainPlayedTracks(DETAILS, [play('rem', 'a'), play('comp', 'b'), play('live', 'c')]);
-  assert.deepEqual(untouched, { kept: DETAILS, changed: false });
+test('nextPlayedTracks adds new details and leaves the rest alone below the history cap', () => {
+  const entries = [play('rem', '2026-12-20T10:00:00Z')];
+  assert.equal(nextPlayedTracks(DETAILS, entries, {}), null); // nothing new, and no play has been dropped
+  const seen = detailsOf(OTHER);
+  assert.deepEqual(nextPlayedTracks(DETAILS, entries, seen), { ...DETAILS, ...seen });
+});
+
+test('nextPlayedTracks drops details of tracks whose plays fell off at the cap', () => {
+  const entries = Array.from({ length: MAX_ENTRIES }, () => play('rem', '2026-12-20T10:00:00Z'));
+  assert.deepEqual(nextPlayedTracks(DETAILS, entries, {}), { rem: DETAILS.rem });
+  // and adds what was seen in the same step
+  const seen = detailsOf(OTHER);
+  assert.deepEqual(nextPlayedTracks(DETAILS, entries, seen), { rem: DETAILS.rem, ...seen });
 });
 
 test('lastPlayedByRecording counts a play of a remaster as a play of the liked original', () => {

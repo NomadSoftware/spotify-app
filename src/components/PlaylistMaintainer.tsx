@@ -6,7 +6,7 @@ import {
   resolveManagedPlaylist,
 } from '../lib/playlist';
 import type { PlaylistCandidate, Resolution, UnresolvedReason } from '../lib/playlistCore';
-import { artistKey, lastPlayedByRecording, unplayedLiked } from '../lib/duplicates';
+import { artistKey, lastPlayedByRecording, notPlayedSince, unplayedLiked } from '../lib/duplicates';
 import { loadHistory, loadPlayedTracks, onHistoryChanged, recentTrackIds } from '../lib/history';
 import { neglectBalls, randomSample, weightedSample } from '../lib/util';
 import { getLikedTracks } from '../lib/likedCache';
@@ -137,8 +137,8 @@ export default function PlaylistMaintainer() {
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }, []);
 
-  // Follow syncs from any tab, so the stats below don't freeze at the numbers
-  // from when this tab was opened.
+  // Follow history syncs, so the stats below don't freeze at the numbers from
+  // when this tab was opened.
   useEffect(() => onHistoryChanged(() => setHistory(loadHistory())), []);
 
   const windowMs = settings.windowDays * 24 * 60 * 60_000;
@@ -171,7 +171,7 @@ export default function PlaylistMaintainer() {
       // and for the days-unplayed weighting alike.
       const detailsNow = loadPlayedTracks();
       const lastPlayed = lastPlayedByRecording(liked ?? [], historyNow, detailsNow);
-      const pool = unplayedLiked(liked ?? [], historyNow, windowMs, detailsNow);
+      const pool = notPlayedSince(liked ?? [], lastPlayed, Date.now() - windowMs);
 
       // Every candidate is in the hopper; the weighting only decides how many
       // balls it holds. Draw order favours the most neglected, so the picks

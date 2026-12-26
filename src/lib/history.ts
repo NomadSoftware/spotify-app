@@ -1,5 +1,5 @@
 import { fetchRecentlyPlayed } from './tracks';
-import { mergePlays, MAX_ENTRIES, retainPlayedTracks } from './historyCore';
+import { mergePlays, MAX_ENTRIES, nextPlayedTracks } from './historyCore';
 import type { PlayEntry, PlayedTrack, PlayedTracks } from './types';
 
 const HISTORY_KEY = 'sp.history';
@@ -64,27 +64,21 @@ export function loadPlayedTracks(): PlayedTracks {
   }
 }
 
-/** Add newly seen track details to the stored table. Returns the merged table. */
-export function rememberPlayedTracks(seen: PlayedTracks): PlayedTracks {
-  const merged = { ...loadPlayedTracks(), ...seen };
+/**
+ * Bring the stored table in line with `entries` and add newly seen tracks:
+ * one read and at most one write per sync. Called after the history itself is
+ * saved, so details are never kept for plays that failed to save.
+ */
+function rememberPlayedTracks(entries: PlayEntry[], seen: PlayedTracks): void {
+  const next = nextPlayedTracks(loadPlayedTracks(), entries, seen);
+  if (!next) return;
   try {
-    localStorage.setItem(PLAYED_KEY, JSON.stringify(merged));
-  } catch {
-    /* quota: same fallback as rememberNames. The returned table covers this
-       session, and the details are re-captured the next time the track plays */
-  }
-  return merged;
-}
-
-/** Drop details of tracks no longer in `entries`. Only writes when something goes. */
-function prunePlayedTracks(entries: PlayEntry[]): void {
-  if (entries.length < MAX_ENTRIES) return; // nothing was trimmed
-  const { kept, changed } = retainPlayedTracks(loadPlayedTracks(), entries);
-  if (!changed) return;
-  try {
-    localStorage.setItem(PLAYED_KEY, JSON.stringify(kept));
+    localStorage.setItem(PLAYED_KEY, JSON.stringify(next));
   } catch (err) {
-    console.error('[history] could not trim the stored track details', err);
+    // The table keeps its old contents. Those plays still match by id, and
+    // the details come round again the next time the track plays. Logged
+    // rather than thrown: the history itself saved, so nothing was lost.
+    console.error('[history] could not save the track details', err);
   }
 }
 
@@ -156,38 +150,42 @@ export async function syncHistory(): Promise<number> {
   let entries = loadHistory();
   const before = entries.length;
   let oldestSeenMs: number | undefined;
-  for (let page = 0; page < 4; page++) {
-    const res = await fetchRecentlyPlayed({ limit: 50, before: oldestSeenMs });
-    if (res.items.length === 0) break;
-    const plays: PlayEntry[] = [];
-    const names: TrackNames = {};
-    const details: PlayedTracks = {};
-    for (const it of res.items) {
-      if (!it.track.id) continue;
-      plays.push({ trackId: it.track.id, playedAt: it.played_at });
-      if (it.track.name) {
-        names[it.track.id] = `${it.track.name} — ${it.track.artists?.[0]?.name ?? ''}`.trim();
+  try {
+    for (let page = 0; page < 4; page++) {
+      const res = await fetchRecentlyPlayed({ limit: 50, before: oldestSeenMs });
+      if (res.items.length === 0) break;
+      const plays: PlayEntry[] = [];
+      const names: TrackNames = {};
+      const details: PlayedTracks = {};
+      for (const it of res.items) {
+        if (!it.track.id) continue;
+        plays.push({ trackId: it.track.id, playedAt: it.played_at });
+        if (it.track.name) {
+          names[it.track.id] = `${it.track.name} — ${it.track.artists?.[0]?.name ?? ''}`.trim();
+        }
+        if (it.track.name && it.track.duration_ms) {
+          details[it.track.id] = {
+            name: it.track.name,
+            artist: it.track.artists?.[0]?.name ?? '',
+            durationMs: it.track.duration_ms,
+          };
+        }
       }
-      if (it.track.name && it.track.duration_ms) {
-        details[it.track.id] = {
-          name: it.track.name,
-          artist: it.track.artists?.[0]?.name ?? '',
-          durationMs: it.track.duration_ms,
-        };
-      }
+      entries = mergePlays(entries, plays);
+      if (Object.keys(names).length > 0) rememberNames(names);
+      const kept = entries.slice(0, MAX_ENTRIES);
+      saveHistory(kept);
+      rememberPlayedTracks(kept, details);
+      const oldestInPage = res.items[res.items.length - 1].played_at;
+      const oldestInPageMs = Date.parse(oldestInPage);
+      if (oldestSeenMs === undefined || oldestInPageMs < oldestSeenMs) oldestSeenMs = oldestInPageMs;
+      if (res.items.length < 50) break;
     }
-    entries = mergePlays(entries, plays);
-    if (Object.keys(names).length > 0) rememberNames(names);
-    if (Object.keys(details).length > 0) rememberPlayedTracks(details);
-    const kept = entries.slice(0, MAX_ENTRIES);
-    saveHistory(kept);
-    prunePlayedTracks(kept);
-    const oldestInPage = res.items[res.items.length - 1].played_at;
-    const oldestInPageMs = Date.parse(oldestInPage);
-    if (oldestSeenMs === undefined || oldestInPageMs < oldestSeenMs) oldestSeenMs = oldestInPageMs;
-    if (res.items.length < 50) break;
+  } finally {
+    // Pages are saved as they arrive, so the views hear about them even when a
+    // later page fails.
+    notifyHistoryChanged();
   }
-  notifyHistoryChanged();
   return entries.length - before;
 }
 

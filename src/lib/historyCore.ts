@@ -30,20 +30,27 @@ export function recentTrackIds(entries: PlayEntry[], windowMs: number, now = Dat
 }
 
 /**
- * The played-track details still needed by `entries`. Called once the
- * history is at its cap, so the per-track table shrinks along with the
- * history it serves. `changed` is false when nothing was dropped.
+ * The details table as it should be for `entries`: `seen` added, and, once the
+ * history is at its cap (so older plays have been dropped), anything without a
+ * remaining play removed. null when the stored table already is that, so the
+ * caller can skip the write.
  */
-export function retainPlayedTracks(
-  details: PlayedTracks,
+export function nextPlayedTracks(
+  stored: PlayedTracks,
   entries: readonly PlayEntry[],
-): { kept: PlayedTracks; changed: boolean } {
-  const wanted = new Set(entries.map((e) => e.trackId));
-  const kept: PlayedTracks = {};
+  seen: PlayedTracks,
+): PlayedTracks | null {
+  let base = stored;
   let changed = false;
-  for (const [id, info] of Object.entries(details)) {
-    if (wanted.has(id)) kept[id] = info;
-    else changed = true;
+  // Below the cap no play has been dropped yet, so nothing can be orphaned.
+  if (entries.length >= MAX_ENTRIES) {
+    const wanted = new Set(entries.map((e) => e.trackId));
+    base = {};
+    for (const [id, info] of Object.entries(stored)) {
+      if (wanted.has(id)) base[id] = info;
+      else changed = true;
+    }
   }
-  return { kept, changed };
+  if (Object.keys(seen).length === 0) return changed ? base : null;
+  return { ...base, ...seen };
 }

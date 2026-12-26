@@ -89,7 +89,8 @@ environment when building outside this machine.
   same title and artist (after cleanup), same kind of performance, lengths
   within 5 seconds. So a remaster or compilation track counts, while a live,
   acoustic or instrumental version or a re-record does not, however close its
-  length. A "Various Artists" credit stands in for the real artist. A play
+  length. A version marker the rule doesn't recognize is left to the length
+  check. A "Various Artists" credit stands in for the real artist. A play
   whose track is known only by its id matches by id only.
   `PUT /playlists/{id}/items` replaces the playlist's contents (≤100 URIs per
   call). Candidates are drawn as a lottery. With **Weighted by neglect**
