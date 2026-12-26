@@ -40,6 +40,18 @@ export function normalizeArtist(raw: string): string {
   return s.trim();
 }
 
+/**
+ * Artist identity for grouping: the normalized primary artist, so "Artist",
+ * "ARTIST" and "Artist feat. Someone" count as one. A name with no letters or
+ * digits ("!!!") keeps its raw form, since normalization leaves nothing to
+ * group by. A blank artist is its own group: unknown artists are no evidence
+ * of being the same artist.
+ */
+export function artistKey(track: { id: string; artist: string }): string {
+  const raw = track.artist.trim().toLowerCase();
+  return normalizeArtist(raw) || raw || `track:${track.id}`;
+}
+
 export interface FindOptions {
   /** Max duration difference for two versions to be considered the same recording. */
   durationToleranceMs?: number;

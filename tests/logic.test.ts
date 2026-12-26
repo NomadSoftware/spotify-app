@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { normalizeName, normalizeArtist, findDuplicatePairs } from '../src/lib/duplicates.ts';
+import { normalizeName, normalizeArtist, artistKey, findDuplicatePairs } from '../src/lib/duplicates.ts';
 import { mergePlays, recentTrackIds, playKey, lastPlayedMap, MAX_ENTRIES } from '../src/lib/historyCore.ts';
-import { chunk, randomSample, orderByNeglect, selectNeglectFirst } from '../src/lib/util.ts';
+import { chunk, randomSample, neglectBalls, weightedSample } from '../src/lib/util.ts';
 import { mapSavedTrack, type SavedTrackPageItem } from '../src/lib/mapping.ts';
 import {
   decidePlaylist,
@@ -233,25 +233,61 @@ test('randomSample returns the right count without duplicates', () => {
   assert.deepEqual(randomSample([], 3), []);
 });
 
-// ---- neglect-first selection ----
+// ---- lottery: balls ----
 
 function negTrack(id: string, addedAt: string) {
   return { id, addedAt };
 }
 
-test('orderByNeglect puts never-played (oldest liked) before played (oldest last-play)', () => {
-  const tracks = [
-    negTrack('recent-like', '2026-11-20'), // never played, liked recently
-    negTrack('old-like', '2015-01-01'), // never played, liked long ago
-    negTrack('played-a', '2020-01-01'), // played 8 days ago
-    negTrack('played-b', '2019-01-01'), // played 9 days ago
-  ];
+const DAY = 24 * 3600_000;
+const NOW = Date.parse('2026-11-20T12:00:00Z');
+const LONG_AGO = '2010-01-01T00:00:00Z'; // a like date old enough never to matter
+
+test('neglectBalls: one ball on the first eligible day, one more per day after', () => {
+  const now = Date.parse('2026-11-20T00:00:00Z');
+  const tracks = [negTrack('first-day', LONG_AGO), negTrack('day-3', LONG_AGO), negTrack('day-9', LONG_AGO)];
   const lastPlayed = new Map([
-    ['played-a', '2026-11-14'],
-    ['played-b', '2026-11-13'],
+    ['first-day', '2026-11-13T00:00:00Z'], // window ends exactly now
+    ['day-3', '2026-11-11T00:00:00Z'], // window ended 2 days ago
+    ['day-9', '2026-11-05T00:00:00Z'], // window ended 8 days ago
   ]);
-  const ordered = orderByNeglect(tracks, lastPlayed);
-  assert.deepEqual(ordered.map((t) => t.id), ['old-like', 'recent-like', 'played-b', 'played-a']);
+  const balls = neglectBalls(tracks, lastPlayed, 7 * DAY, now);
+  assert.equal(balls.get('first-day'), 1);
+  assert.equal(balls.get('day-3'), 3);
+  assert.equal(balls.get('day-9'), 9);
+});
+
+test('neglectBalls: a song liked after its window ended counts from the like date', () => {
+  const tracks = [negTrack('late-like', '2026-11-18T00:00:00Z')]; // liked 2.5 days ago
+  const lastPlayed = new Map([['late-like', '2026-10-01T00:00:00Z']]); // window ended Oct 8
+  assert.equal(neglectBalls(tracks, lastPlayed, 7 * DAY, NOW).get('late-like'), 3);
+});
+
+test('neglectBalls: never-played songs count from the like date, capped at the most neglected played song + 1', () => {
+  const tracks = [
+    negTrack('played', LONG_AGO),
+    negTrack('never-new', '2026-11-18T00:00:00Z'), // under the cap on its own
+    negTrack('never-old', '2015-01-01T00:00:00Z'), // thousands of days: capped
+  ];
+  const lastPlayed = new Map([['played', '2026-11-05T00:00:00Z']]); // 9 balls
+  const balls = neglectBalls(tracks, lastPlayed, 7 * DAY, NOW);
+  assert.equal(balls.get('played'), 9);
+  assert.equal(balls.get('never-new'), 3);
+  assert.equal(balls.get('never-old'), 10);
+});
+
+test('neglectBalls: with no recorded plays there is no cap, so older likes weigh more', () => {
+  const tracks = [negTrack('old', '2026-11-01T00:00:00Z'), negTrack('new', '2026-11-19T00:00:00Z')];
+  const balls = neglectBalls(tracks, new Map(), 7 * DAY, NOW);
+  assert.equal(balls.get('old'), 20);
+  assert.equal(balls.get('new'), 2);
+});
+
+test('neglectBalls: never fewer than one ball, even with a future or unknown date', () => {
+  const tracks = [negTrack('future', '2027-01-01T00:00:00Z'), negTrack('no-date', 'not-a-date')];
+  const balls = neglectBalls(tracks, new Map(), 7 * DAY, NOW);
+  assert.equal(balls.get('future'), 1);
+  assert.equal(balls.get('no-date'), 1);
 });
 
 test('lastPlayedMap keeps the most recent play per track', () => {
@@ -265,55 +301,111 @@ test('lastPlayedMap keeps the most recent play per track', () => {
   assert.equal(map.size, 2);
 });
 
-test('selectNeglectFirst takes half from the neglect pool, half from the balance', () => {
-  // 6 candidates, neglect pool of 4 (2 never-played + 2 old plays), 2 recent plays.
-  const candidates = [
-    negTrack('n-old', '2015-01-01'),
-    negTrack('n-new', '2026-11-20'),
-    negTrack('p-9d', '2019-01-01'),
-    negTrack('p-8d', '2020-01-01'),
-    negTrack('p-7.5d', '2021-01-01'),
-    negTrack('p-7.2d', '2022-01-01'),
+// ---- lottery: the draw ----
+
+// Deterministic PRNG (mulberry32), so the statistical check below can't flake.
+function seeded(seed: number): () => number {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// "a1", "a2", "b1"… → items in group A, A, B…: the first letter is the group.
+function inGroups(...ids: string[]): { id: string; g: string }[] {
+  return ids.map((id) => ({ id, g: id[0].toUpperCase() }));
+}
+
+test('weightedSample returns the right count without duplicates', () => {
+  const items = [1, 2, 3, 4, 5, 6, 7, 8];
+  const { picked, largestGroup } = weightedSample(items, () => 1, 3, () => 0.3);
+  assert.equal(picked.length, 3);
+  assert.equal(new Set(picked).size, 3);
+  for (const p of picked) assert.ok(items.includes(p));
+  assert.equal(largestGroup, 0); // no limit given, so nothing was counted
+  assert.equal(weightedSample(items, () => 1, 100, () => 0.5).picked.length, 8); // capped at pool size
+  assert.deepEqual(weightedSample([], () => 1, 3).picked, []);
+  assert.deepEqual(weightedSample(items, () => 1, 0).picked, []);
+  assert.deepEqual(weightedSample(items, () => 1, -1).picked, []);
+});
+
+test('weightedSample draws the heaviest item first', () => {
+  // A constant rand() makes a key depend only on its weight, so draw order is weight order.
+  const weight: Record<string, number> = { light: 1, mid: 5, heavy: 100 };
+  const { picked } = weightedSample(['light', 'heavy', 'mid'], (s) => weight[s], 3, () => 0.5);
+  assert.deepEqual(picked, ['heavy', 'mid', 'light']);
+});
+
+test('weightedSample gives heavy items a larger share of the sample', () => {
+  const items = Array.from({ length: 40 }, (_, i) => ({ w: i < 20 ? 9 : 1 }));
+  let heavy = 0;
+  const rounds = 200;
+  for (let round = 1; round <= rounds; round++) {
+    heavy += weightedSample(items, (t) => t.w, 20, seeded(round)).picked.filter((t) => t.w === 9).length;
+  }
+  const share = heavy / (rounds * 20);
+  // Equal odds would give 0.5; this setup measures about 0.82. A range rather
+  // than an exact number: the point is the direction and rough size of the
+  // effect, not the precise odds.
+  assert.ok(share > 0.75 && share < 1, `heavy share of the sample was ${share}`);
+});
+
+test('weightedSample never draws an item without a ball', () => {
+  const { picked } = weightedSample(['x', 'y', 'z'], (s) => (s === 'y' ? 0 : 1), 3, () => 0.5);
+  assert.deepEqual(picked, ['x', 'z']);
+});
+
+test('weightedSample respects the per-group limit', () => {
+  // Constant rand() with equal weights: draw order is the input order.
+  const items = inGroups('a1', 'a2', 'a3', 'b1', 'b2', 'c1');
+  const { picked, largestGroup } = weightedSample(items, () => 1, 5, () => 0.5, { max: 2, groupOf: (t) => t.g });
+  assert.deepEqual(picked.map((t) => t.id), ['a1', 'a2', 'b1', 'b2', 'c1']); // a3 is passed over
+  assert.equal(largestGroup, 2); // the limit held
+});
+
+test('weightedSample skips past a capped group to the next-drawn items', () => {
+  const items = [
+    { id: 'a1', w: 100 },
+    { id: 'a2', w: 90 },
+    { id: 'a3', w: 80 },
+    { id: 'b1', w: 1 },
   ];
-  const lastPlayed = new Map([
-    ['p-9d', '2026-11-13'],
-    ['p-8d', '2026-11-14'],
-    ['p-7.5d', '2026-11-15'],
-    ['p-7.2d', '2026-11-16'],
-  ]);
-  // rand() = 0 always → samples take pool items in order.
-  const { picked, fromNeglect } = selectNeglectFirst(candidates, lastPlayed, 4, () => 0, 4);
-  assert.equal(picked.length, 4);
-  assert.equal(fromNeglect, 2);
-  assert.deepEqual(picked.slice(0, 2).map((t) => t.id), ['n-old', 'n-new']); // neglect half
-  assert.deepEqual(picked.slice(2).map((t) => t.id), ['p-7.5d', 'p-7.2d']); // balance = beyond the pool
-  assert.equal(new Set(picked).size, 4); // no duplicates
+  const { picked } = weightedSample(items, (t) => t.w, 3, () => 0.5, { max: 2, groupOf: (t) => t.id[0] });
+  assert.deepEqual(picked.map((t) => t.id), ['a1', 'a2', 'b1']);
 });
 
-test('selectNeglectFirst fills from the neglected pool when the balance runs short', () => {
-  const candidates = [
-    negTrack('a', '2015-01-01'),
-    negTrack('b', '2016-01-01'),
-    negTrack('c', '2017-01-01'),
-    negTrack('d', '2018-01-01'),
-  ]; // neglect pool of 4 = all candidates → balance empty → shortfall fill runs
-  const { picked, fromNeglect } = selectNeglectFirst(candidates, new Map(), 4, () => 0, 4);
-  assert.equal(picked.length, 4);
-  assert.equal(new Set(picked).size, 4);
-  assert.equal(fromNeglect, 2); // 2 direct + 2 filled, still reported as 2
+test("weightedSample raises the limit when the groups alone can't fill the sample", () => {
+  const items = inGroups('a1', 'a2', 'a3', 'b1', 'b2', 'b3');
+  const { picked, largestGroup } = weightedSample(items, () => 1, 6, () => 0.5, { max: 2, groupOf: (t) => t.g });
+  // Two from each group first, then the leftovers once the limit rises.
+  assert.deepEqual(picked.map((t) => t.id), ['a1', 'a2', 'b1', 'b2', 'a3', 'b3']);
+  // Above the limit asked for, so the caller can report the raise.
+  assert.equal(largestGroup, 3);
 });
 
-test('selectNeglectFirst with size larger than candidates returns all candidates', () => {
-  const candidates = [negTrack('a', '2020-01-01'), negTrack('b', '2021-01-01')];
-  const { picked } = selectNeglectFirst(candidates, new Map(), 50, () => 0.5, 100);
-  assert.equal(picked.length, 2);
+test('weightedSample with a limit of 0 applies none', () => {
+  const items = inGroups('a1', 'a2', 'a3', 'b1');
+  const { picked, largestGroup } = weightedSample(items, () => 1, 3, () => 0.5, { max: 0, groupOf: (t) => t.g });
+  assert.deepEqual(picked.map((t) => t.id), ['a1', 'a2', 'a3']);
+  assert.equal(largestGroup, 0);
 });
 
-test('selectNeglectFirst with zero or negative size returns empty', () => {
-  const c = [negTrack('a', '2020-01-01')];
-  assert.deepEqual(selectNeglectFirst(c, new Map(), 0).picked, []);
-  assert.deepEqual(selectNeglectFirst(c, new Map(), -3).picked, []);
-  assert.equal(selectNeglectFirst(c, new Map(), -3).fromNeglect, 0);
+test('weightedSample ignores a limit that has nothing to group by', () => {
+  const items = inGroups('a1', 'a2', 'a3', 'a4');
+  const { picked, largestGroup } = weightedSample(items, () => 1, 3, () => 0.5, { max: 2 });
+  assert.deepEqual(picked.map((t) => t.id), ['a1', 'a2', 'a3']);
+  assert.equal(largestGroup, 0);
+});
+
+test('artistKey groups name variants of one artist and keeps blank artists apart', () => {
+  assert.equal(
+    artistKey({ id: '1', artist: 'Radiohead' }),
+    artistKey({ id: '2', artist: 'RADIOHEAD feat. Someone' }),
+  );
+  assert.equal(artistKey({ id: '3', artist: '!!!' }), artistKey({ id: '4', artist: ' !!! ' })); // no letters to normalize
+  assert.notEqual(artistKey({ id: '1', artist: '' }), artistKey({ id: '2', artist: '' }));
 });
 
 test('randomSample returns empty for zero or negative size', () => {

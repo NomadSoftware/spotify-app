@@ -84,9 +84,13 @@ environment when building outside this machine.
   History tab shows your coverage window honestly.
 - **Playlist**: candidates = liked songs − tracks played within the window;
   `PUT /playlists/{id}/items` replaces the playlist's contents (≤100 URIs per
-  call). With **neglect-first** enabled (default), half the playlist comes from
-  the 100 least-heard candidates — never-recorded-in-history first (oldest
-  likes first), then oldest last-played — and the rest from the balance.
+  call). Candidates are drawn as a lottery. With **Weighted by neglect**
+  (default) a song gets one ball on its first day outside the window and one
+  more per day after, counted from the later of its like date and the end of
+  its window; songs with no recorded play are capped at one more than the most
+  neglected song that has one. **Equal odds** gives every candidate one ball.
+  "Max per artist" (0 to 4, default 2) limits what one artist can contribute,
+  and rises only when there aren't enough other candidates.
   Refreshes only when you press "Refresh playlist now"; the tab shows when the
   playlist was last updated.
 - **Which playlist gets updated**: the app finds its playlist by name. It
