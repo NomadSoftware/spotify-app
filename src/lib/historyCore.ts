@@ -1,4 +1,4 @@
-import type { PlayEntry } from './types';
+import type { PlayEntry, PlayedTracks } from './types';
 
 // Cap stored entries (~15000 plays ≈ a year of heavy listening) so localStorage
 // never overflows its ~5 MB budget.
@@ -29,12 +29,21 @@ export function recentTrackIds(entries: PlayEntry[], windowMs: number, now = Dat
   return ids;
 }
 
-/** trackId → most recent recorded play (ISO). Tracks with no recorded plays are absent. */
-export function lastPlayedMap(entries: PlayEntry[]): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const e of entries) {
-    const prev = map.get(e.trackId);
-    if (!prev || e.playedAt > prev) map.set(e.trackId, e.playedAt);
+/**
+ * The played-track details still needed by `entries`. Called once the
+ * history is at its cap, so the per-track table shrinks along with the
+ * history it serves. `changed` is false when nothing was dropped.
+ */
+export function retainPlayedTracks(
+  details: PlayedTracks,
+  entries: readonly PlayEntry[],
+): { kept: PlayedTracks; changed: boolean } {
+  const wanted = new Set(entries.map((e) => e.trackId));
+  const kept: PlayedTracks = {};
+  let changed = false;
+  for (const [id, info] of Object.entries(details)) {
+    if (wanted.has(id)) kept[id] = info;
+    else changed = true;
   }
-  return map;
+  return { kept, changed };
 }

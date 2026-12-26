@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   adoptManagedPlaylist,
   createManagedPlaylist,
@@ -6,8 +6,8 @@ import {
   resolveManagedPlaylist,
 } from '../lib/playlist';
 import type { PlaylistCandidate, Resolution, UnresolvedReason } from '../lib/playlistCore';
-import { lastPlayedMap, loadHistory, recentTrackIds } from '../lib/history';
-import { artistKey } from '../lib/duplicates';
+import { artistKey, lastPlayedByRecording, unplayedLiked } from '../lib/duplicates';
+import { loadHistory, loadPlayedTracks, onHistoryChanged, recentTrackIds } from '../lib/history';
 import { neglectBalls, randomSample, weightedSample } from '../lib/util';
 import { getLikedTracks } from '../lib/likedCache';
 import type { LikedTrack, PlayEntry } from '../lib/types';
@@ -77,7 +77,7 @@ function loadSettings(): Settings {
 export default function PlaylistMaintainer() {
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [liked, setLiked] = useState<LikedTrack[] | null>(null);
-  const [history] = useState<PlayEntry[]>(() => loadHistory());
+  const [history, setHistory] = useState<PlayEntry[]>(() => loadHistory());
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -137,9 +137,21 @@ export default function PlaylistMaintainer() {
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }, []);
 
+  // Follow syncs from any tab, so the stats below don't freeze at the numbers
+  // from when this tab was opened.
+  useEffect(() => onHistoryChanged(() => setHistory(loadHistory())), []);
+
   const windowMs = settings.windowDays * 24 * 60 * 60_000;
-  const recent = recentTrackIds(history, windowMs);
-  const candidates = (liked ?? []).filter((t) => !recent.has(t.id));
+  const recent = useMemo(() => recentTrackIds(history, windowMs), [history, windowMs]);
+  // Track details and the candidate count both follow the history, so they are
+  // worked out when it changes rather than on every keystroke. Counted the way
+  // the refresh counts: a play of another copy of the same recording counts
+  // as a play of the liked one.
+  const details = useMemo(() => loadPlayedTracks(), [history]);
+  const candidates = useMemo(
+    () => (liked ? unplayedLiked(liked, history, windowMs, details) : []),
+    [liked, history, windowMs, details],
+  );
 
   const refreshPlaylist = async () => {
     setBusy(true);
@@ -152,11 +164,14 @@ export default function PlaylistMaintainer() {
         return;
       }
       const playlist = r.playlist;
-      // Fresh history at refresh time, not the mount-time snapshot.
+      // Fresh history and track details at refresh time, not the mount-time snapshot.
       const historyNow = loadHistory();
-      const lastPlayed = lastPlayedMap(historyNow);
-      const recent = recentTrackIds(historyNow, windowMs);
-      const pool = (liked ?? []).filter((t) => !recent.has(t.id));
+      // A play of another copy of the same recording (a remaster, a
+      // compilation track) counts as a play of the liked one, for the window
+      // and for the days-unplayed weighting alike.
+      const detailsNow = loadPlayedTracks();
+      const lastPlayed = lastPlayedByRecording(liked ?? [], historyNow, detailsNow);
+      const pool = unplayedLiked(liked ?? [], historyNow, windowMs, detailsNow);
 
       // Every candidate is in the hopper; the weighting only decides how many
       // balls it holds. Draw order favours the most neglected, so the picks
@@ -247,7 +262,8 @@ export default function PlaylistMaintainer() {
       <p className="muted">
         Keeps a playlist filled with liked songs you haven't heard in a while. Which songs count as
         "heard" comes from the local play history — see the <strong>Play history</strong> tab for
-        coverage.
+        coverage. Hearing another copy of the same recording, such as a remaster or a compilation
+        track, counts as hearing the version you liked.
       </p>
 
       <div className="settings-grid">
