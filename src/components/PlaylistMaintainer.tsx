@@ -7,17 +7,22 @@ import {
 } from '../lib/playlist';
 import type { PlaylistCandidate, Resolution, UnresolvedReason } from '../lib/playlistCore';
 import { lastPlayedMap, loadHistory, recentTrackIds } from '../lib/history';
-import { randomSample, selectNeglectFirst } from '../lib/util';
+import { artistKey } from '../lib/duplicates';
+import { neglectBalls, randomSample, weightedSample } from '../lib/util';
 import { getLikedTracks } from '../lib/likedCache';
 import type { LikedTrack, PlayEntry } from '../lib/types';
 
 const SETTINGS_KEY = 'sp.playlist.settings';
 
+/** How the lottery weights candidates: by days unplayed, or one ball each. */
+type Weighting = 'neglect' | 'equal';
+
 interface Settings {
   name: string;
   size: number;
   windowDays: number;
-  neglectFirst: boolean;
+  weighting: Weighting;
+  maxPerArtist: number;
   lastRefreshTs: number;
 }
 
@@ -31,7 +36,8 @@ const DEFAULTS: Settings = {
   name: 'Not Recently Played',
   size: 50,
   windowDays: 7,
-  neglectFirst: true,
+  weighting: 'neglect',
+  maxPerArtist: 2,
   lastRefreshTs: 0,
 };
 
@@ -44,14 +50,22 @@ function clampNumber(v: unknown, min: number, max: number, fallback: number): nu
 function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    const parsed = raw ? (JSON.parse(raw) as Partial<Settings>) : {};
+    const parsed = raw ? (JSON.parse(raw) as Partial<Settings> & { neglectFirst?: unknown }) : {};
     // Clamp/validate: a stale or hand-edited blob must not feed bad values
     // into the sliders or the selection logic.
+    // neglectFirst is the checkbox that `weighting` replaced: its on/off
+    // carries across, so an existing install keeps the choice it made.
+    const legacy: Weighting | undefined =
+      typeof parsed.neglectFirst === 'boolean' ? (parsed.neglectFirst ? 'neglect' : 'equal') : undefined;
     return {
       name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : DEFAULTS.name,
       size: clampNumber(parsed.size, 10, 200, DEFAULTS.size),
       windowDays: clampNumber(parsed.windowDays, 1, 30, DEFAULTS.windowDays),
-      neglectFirst: typeof parsed.neglectFirst === 'boolean' ? parsed.neglectFirst : DEFAULTS.neglectFirst,
+      weighting:
+        parsed.weighting === 'neglect' || parsed.weighting === 'equal'
+          ? parsed.weighting
+          : (legacy ?? DEFAULTS.weighting),
+      maxPerArtist: clampNumber(parsed.maxPerArtist, 0, 4, DEFAULTS.maxPerArtist),
       lastRefreshTs: clampNumber(parsed.lastRefreshTs, 0, Number.MAX_SAFE_INTEGER, 0),
     };
   } catch (err) {
@@ -144,27 +158,40 @@ export default function PlaylistMaintainer() {
       const recent = recentTrackIds(historyNow, windowMs);
       const pool = (liked ?? []).filter((t) => !recent.has(t.id));
 
-      let picked: LikedTrack[];
-      let fromNeglect = 0;
-      if (settings.neglectFirst) {
-        const result = selectNeglectFirst(pool, lastPlayed, settings.size);
-        picked = result.picked;
-        fromNeglect = result.fromNeglect;
-      } else {
-        picked = randomSample(pool, settings.size);
-      }
+      // Every candidate is in the hopper; the weighting only decides how many
+      // balls it holds. Draw order favours the most neglected, so the picks
+      // are shuffled to keep the playlist's order random.
+      const balls = settings.weighting === 'neglect' ? neglectBalls(pool, lastPlayed, windowMs) : null;
+      const { picked: drawn, largestGroup } = weightedSample(
+        pool,
+        (t) => balls?.get(t.id) ?? 1,
+        settings.size,
+        Math.random,
+        { max: settings.maxPerArtist, groupOf: artistKey },
+      );
+      const picked = randomSample(drawn, drawn.length);
       await replacePlaylistItems(playlist.id, picked.map((t) => t.uri));
       update({ lastRefreshTs: Date.now() });
       setPlaylistUrl(playlist.url);
       setUnresolved(null);
+      // The limit rises when the other candidates can't fill the playlist, so
+      // report what happened rather than what the slider says.
+      const perArtist =
+        settings.maxPerArtist === 0
+          ? ''
+          : largestGroup <= settings.maxPerArtist
+            ? `, at most ${settings.maxPerArtist} per artist`
+            : `, with the per-artist limit raised to ${largestGroup} to fill the playlist`;
       if (picked.length === 0) {
         setStatus('No candidates available — every liked song was played within the window.');
-      } else if (settings.neglectFirst) {
+      } else if (settings.weighting === 'neglect') {
         setStatus(
-          `Playlist "${playlist.name}" updated with ${picked.length} song(s) — ${fromNeglect} from your least-heard pool, ${picked.length - fromNeglect} from the rest.`,
+          `Playlist "${playlist.name}" updated with ${picked.length} song(s), weighted by days unplayed${perArtist}.`,
         );
       } else {
-        setStatus(`Playlist "${playlist.name}" updated with ${picked.length} random song(s) not played in the last ${settings.windowDays} day(s).`);
+        setStatus(
+          `Playlist "${playlist.name}" updated with ${picked.length} random song(s) not played in the last ${settings.windowDays} day(s)${perArtist}.`,
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -254,20 +281,51 @@ export default function PlaylistMaintainer() {
             onChange={(e) => update({ windowDays: Number(e.target.value) })}
           />
         </label>
-        <label className="checkbox">
+        <label>
+          Max per artist: {settings.maxPerArtist === 0 ? 'no limit' : settings.maxPerArtist}
           <input
-            type="checkbox"
-            checked={settings.neglectFirst}
-            onChange={(e) => update({ neglectFirst: e.target.checked })}
+            type="range"
+            min={0}
+            max={4}
+            step={1}
+            value={settings.maxPerArtist}
+            onChange={(e) => update({ maxPerArtist: Number(e.target.value) })}
           />
-          Neglect-first: half the playlist from your 100 least-heard songs
         </label>
+        <fieldset className="odds">
+          <legend>Odds</legend>
+          <label className="checkbox">
+            <input
+              type="radio"
+              name="playlist-odds"
+              checked={settings.weighting === 'neglect'}
+              onChange={() => update({ weighting: 'neglect' })}
+            />
+            Weighted by neglect: the longer a song goes unplayed, the better its chances
+          </label>
+          <label className="checkbox">
+            <input
+              type="radio"
+              name="playlist-odds"
+              checked={settings.weighting === 'equal'}
+              onChange={() => update({ weighting: 'equal' })}
+            />
+            Equal odds: every not-recently-played song gets one ball
+          </label>
+        </fieldset>
       </div>
-      {settings.neglectFirst && (
+      {settings.weighting === 'neglect' && (
         <p className="muted hint">
-          "Least heard" = never recorded in your local history first (oldest likes first), then
-          tracks whose last recorded play is oldest. With little history so far this favors your
-          oldest likes; it sharpens as coverage grows.
+          A song gets 1 ball on its first day outside the window and 1 more for each day after,
+          counted from the later of when you liked it and when it stopped counting as recently
+          played. Songs with no recorded play get at most one ball more than the most neglected
+          song that has one, so this sharpens as your history coverage grows.
+        </p>
+      )}
+      {settings.maxPerArtist > 0 && (
+        <p className="muted hint">
+          "Max per artist" rises only when there aren't enough other candidates to fill the
+          playlist.
         </p>
       )}
 
